@@ -2234,10 +2234,16 @@ class afcACE(afcUnit):
 
     # ── AFC unit hooks ──────────────────────────────────────────────
 
-    def prep_load(self, lane: AFCLane) -> None:
+    @staticmethod
+    def _gcmd(gcmd: Any = None) -> Any:
+        # AFC 26.11+ requires a gcmd context on LED/sync/error helpers.
+        # "callback" is AFC's sentinel for async / no-mutex callers.
+        return "callback" if gcmd is None else gcmd
+
+    def prep_load(self, lane: AFCLane, gcmd: Any = None) -> None:
         pass  # ACE firmware stages filament at the slot on insert
 
-    def prep_post_load(self, lane: AFCLane) -> None:
+    def prep_post_load(self, lane: AFCLane, gcmd: Any = None) -> None:
         pass
 
     def lane_move(self, cur_lane: AFCLane, distance: float, speed_mode: SpeedMode) -> None:
@@ -2337,7 +2343,7 @@ class afcACE(afcUnit):
                 and cur_lane.status not in (AFCLaneState.EJECTING,
                                             AFCLaneState.CALIBRATING))
 
-    def eject_lane(self, lane: AFCLane) -> None:
+    def eject_lane(self, lane: AFCLane, gcmd: Any = None) -> None:
         """LANE_UNLOAD: the reset retract; the spool is then released with
         the slot lever."""
         slot = self._slot_map.get(lane.name)
@@ -2359,8 +2365,9 @@ class afcACE(afcUnit):
 
     # ── load ────────────────────────────────────────────────────────
 
-    def lane_loading(self, lane: AFCLane) -> None:
-        super().lane_loading(lane)
+    def lane_loading(self, lane: AFCLane, gcmd: Any = None) -> None:
+        gcmd = self._gcmd(gcmd)
+        super().lane_loading(lane, gcmd)
         self._early_feed = None
         # TOOL_LOAD calls this before it waits for the hotend: park and do
         # the ACE-only feed now, cold, so only the extruder part of the
@@ -2371,18 +2378,24 @@ class afcACE(afcUnit):
                 and lane.extruder_obj is not None
                 and not self._tail_in_bowden(lane)):
             self._park(lane.extruder_obj)
-            ok = self.unit_load_lane(lane, lane.extruder_obj, to_sensor=True)
+            ok = self.unit_load_lane(lane, lane.extruder_obj,
+                                     load_to_gears=True, gcmd=gcmd)
             self._early_feed = (lane.name, ok)
 
     def unit_load_lane(self, cur_lane: AFCLane, cur_extruder: AFCExtruder,
-                       to_sensor: bool = False) -> bool:
+                       load_to_gears: bool = False, *, gcmd: Any = None,
+                       to_sensor: Optional[bool] = None) -> bool:
         """Full spool→nozzle load; replaces AFC's stepper load path. The
         caller then sets tool_loaded, enables the buffer and purges.
-        to_sensor: stop after the ACE-only part, when the filament is at the
-        toolhead sensor or the blind push past the frame sensor is done (the
-        early feed from lane_loading); the next call engages the gears."""
+        load_to_gears (was to_sensor): stop after the ACE-only part, when the
+        filament is at the toolhead sensor or the blind push past the frame
+        sensor is done (the early feed from lane_loading); the next call
+        engages the gears."""
+        if to_sensor is not None:
+            load_to_gears = bool(to_sensor)
+        gcmd = self._gcmd(gcmd)
         early, self._early_feed = self._early_feed, None
-        resuming = early is not None and early[0] == cur_lane.name and not to_sensor
+        resuming = early is not None and early[0] == cur_lane.name and not load_to_gears
         if resuming and not early[1]:
             return False  # the early feed failed and has been reported
         if resuming:
@@ -2406,7 +2419,7 @@ class afcACE(afcUnit):
                     "already shows filament but no lane is tool-loaded. Clear the "
                     "path, or if filament is legitimately loaded run "
                     "SET_LANE_LOADED LANE=<lane>.",
-                    pause=self.afc.function.in_print())
+                    pause=self.afc.function.in_print(), gcmd=gcmd)
                 return False
         self._operation_active = True
         # Any ACE operation invalidates a pending early feed
@@ -2414,7 +2427,8 @@ class afcACE(afcUnit):
         self._gears_engaged = False
         try:
             # A resumed load is fed and still parked from the early feed
-            if not self._load_inner(cur_lane, cur_extruder, to_sensor, fed=resuming):
+            if not self._load_inner(cur_lane, cur_extruder, load_to_gears,
+                                    fed=resuming, gcmd=gcmd):
                 # Best-effort rescue: pull whatever was fed back clear of the
                 # sensors and the merger, so the failure leaves a clean path.
                 slot = self._slot_map.get(cur_lane.name)
@@ -2428,7 +2442,8 @@ class afcACE(afcUnit):
                     if self._gears_engaged:
                         # Filament reached the gears (the nozzle is hot by
                         # now): cut and pull it out before the ACE retracts
-                        ok, msg = self._clear_toolhead(cur_lane, cur_extruder)
+                        ok, msg = self._clear_toolhead(cur_lane, cur_extruder,
+                                                       gcmd=gcmd)
                     if ok:
                         ok, msg = self._retract_clear_of_sensors(cur_lane, slot)
                     if ok:
@@ -2438,14 +2453,18 @@ class afcACE(afcUnit):
                         self.logger.error(f"ACE post-failure retract: {msg}")
                 self.afc.error.handle_lane_failure(
                     cur_lane, f"ACE load failed for {cur_lane.name}",
-                    pause=self.afc.function.in_print())
+                    pause=self.afc.function.in_print(), gcmd=gcmd)
                 return False
             return True
         finally:
             self._operation_active = False
 
     def _load_inner(self, cur_lane: AFCLane, cur_extruder: AFCExtruder,
-                    to_sensor: bool = False, fed: bool = False) -> bool:
+                    load_to_gears: bool = False, *, fed: bool = False,
+                    gcmd: Any = None, to_sensor: Optional[bool] = None) -> bool:
+        if to_sensor is not None:
+            load_to_gears = bool(to_sensor)
+        gcmd = self._gcmd(gcmd)
         slot = self._slot_map.get(cur_lane.name)
         if slot is None:
             self.logger.error(f"No ACE slot mapped for {cur_lane.name}")
@@ -2471,7 +2490,7 @@ class afcACE(afcUnit):
         kind, sensor_fn = sensor if sensor else (None, None)
 
         cur_lane.status = AFCLaneState.TOOL_LOADING
-        self.lane_loading(cur_lane)
+        self.lane_loading(cur_lane, gcmd)
 
         if self._tail_in_bowden(cur_lane):
             # A spent spool's tail occupies sensor->nozzle: push it through
@@ -2484,7 +2503,7 @@ class afcACE(afcUnit):
                 if not ok:
                     self.logger.error(f"ACE feed to hub sensor failed for {cur_lane.name}: {msg}")
                     return False
-            cur_lane.sync_to_extruder()
+            cur_lane.sync_to_extruder(gcmd=gcmd)
             if not self._tail_push(slot, cur_extruder,
                                    bowden + cur_extruder.tool_stn):
                 return False
@@ -2534,7 +2553,7 @@ class afcACE(afcUnit):
                 return False
         cur_lane.loaded_to_hub = True
         cur_lane._load_state = True  # filament now occupies the hub path
-        if to_sensor:
+        if load_to_gears:
             return True
 
         # Toolhead engagement. The filament tip sits at the extruder inlet and
@@ -2547,7 +2566,7 @@ class afcACE(afcUnit):
         # This extrudes through the hotend, so park over the purge area first.
         if not fed:
             self._park(cur_extruder)
-        cur_lane.sync_to_extruder()
+        cur_lane.sync_to_extruder(gcmd=gcmd)
         sync_mm = cur_extruder.tool_stn
         if self.sync_load_mm is not None:
             sync_mm = min(self.sync_load_mm, sync_mm)
@@ -2580,18 +2599,20 @@ class afcACE(afcUnit):
 
     # ── unload ──────────────────────────────────────────────────────
 
-    def _clear_toolhead(self, cur_lane: AFCLane, cur_extruder: AFCExtruder) -> Tuple[bool, str]:
+    def _clear_toolhead(self, cur_lane: AFCLane, cur_extruder: AFCExtruder,
+                        gcmd: Any = None) -> Tuple[bool, str]:
         """Get the filament out of the toolhead so the ACE can retract it:
         cut, then the extruder pulls it out of the gears. Never retract a
         lane from the toolhead without this: an uncut filament is held in
         the hotend and the ACE only winds against it. The nozzle must be hot
         (the caller heats). Used by the unload and by every recovery."""
+        gcmd = self._gcmd(gcmd)
         self.afc.move_e_pos(-2, cur_extruder.tool_unload_speed, "Quick Pull",
                             wait_tool=False)
         cur_lane.disable_buffer()
-        cur_lane.sync_to_extruder()
-        cur_lane.select_lane()
-        self.afc.do_tool_cut_tip_form(cur_lane, cur_extruder)
+        cur_lane.sync_to_extruder(gcmd=gcmd)
+        cur_lane.select_lane(gcmd=gcmd)
+        self.afc.do_tool_cut_tip_form(cur_lane, cur_extruder, gcmd)
 
         # Extruder-driven retract until the filament is out of the gears
         # (post-gear sensor clear). The ACE cannot pull through gripping
@@ -2606,7 +2627,7 @@ class afcACE(afcUnit):
         while cur_extruder.tool_end_state:
             attempts += 1
             if attempts > cur_lane.tool_max_unload_attempts:
-                cur_lane.unsync_to_extruder()
+                cur_lane.unsync_to_extruder(gcmd=gcmd)
                 return False, (f"Failed to clear toolhead sensors unloading {cur_lane.name}; "
                                "filament may be stuck in the toolhead")
             self.afc.move_e_pos(-cur_lane.short_move_dis,
@@ -2618,11 +2639,13 @@ class afcACE(afcUnit):
             self.afc.move_e_pos(-cur_extruder.tool_sensor_after_extruder,
                                 cur_extruder.tool_unload_speed, "After extruder",
                                 wait_tool=True)
-        cur_lane.unsync_to_extruder()
+        cur_lane.unsync_to_extruder(gcmd=gcmd)
         return True, ""
 
-    def unit_unload_lane(self, cur_lane: AFCLane, cur_extruder: AFCExtruder) -> bool:
+    def unit_unload_lane(self, cur_lane: AFCLane, cur_extruder: AFCExtruder,
+                         gcmd: Any = None) -> bool:
         """Full nozzle→slot unload; replaces AFC's stepper unload path."""
+        gcmd = self._gcmd(gcmd)
         if self._motion_blocked("TOOL_UNLOAD"):
             return False
         self._operation_active = True
@@ -2639,22 +2662,22 @@ class afcACE(afcUnit):
                 # skip the cut and retract with the filament still loaded
                 self.afc.error.handle_lane_failure(
                     cur_lane, f"Cannot unload {cur_lane.name}: no status from {self.name}",
-                    pause=self.afc.function.in_print())
+                    pause=self.afc.function.in_print(), gcmd=gcmd)
                 return False
             # Spent spool: the slot is empty and only an ungripped tail
             # remains in the path — there is nothing to cut or retract.
             if not self._slot_present(slot, status):
-                return self._tail_unload(cur_lane, slot)
+                return self._tail_unload(cur_lane, slot, gcmd=gcmd)
 
             # Assist off FIRST — with assist on, the ACE fights every
             # backward move that follows (CosmoACE hardware lesson)
             self._set_assist(slot, False)
 
             cur_lane.status = AFCLaneState.TOOL_UNLOADING
-            ok, msg = self._clear_toolhead(cur_lane, cur_extruder)
+            ok, msg = self._clear_toolhead(cur_lane, cur_extruder, gcmd=gcmd)
             if not ok:
                 self.afc.error.handle_lane_failure(
-                    cur_lane, msg, pause=self.afc.function.in_print())
+                    cur_lane, msg, pause=self.afc.function.in_print(), gcmd=gcmd)
                 return False
             self.afc.afcDeltaTime.log_with_time("Unloaded from toolhead")
 
@@ -2664,7 +2687,7 @@ class afcACE(afcUnit):
             if not ok:
                 self.afc.error.handle_lane_failure(
                     cur_lane, f"ACE retract failed for {cur_lane.name}: {msg}",
-                    pause=self.afc.function.in_print())
+                    pause=self.afc.function.in_print(), gcmd=gcmd)
                 return False
             # The spool is still in its slot and the tip parked behind the
             # merger: staged and loadable, as the status poll keeps it (a
@@ -2674,22 +2697,23 @@ class afcACE(afcUnit):
             self.afc.afcDeltaTime.log_with_time("ACE retract complete")
 
             if self.afc.post_unload_macro is not None:
-                self.gcode.run_script_from_command(self.afc.post_unload_macro)
-            cur_lane.set_tool_unloaded(normal_toolchange=True)
+                self.afc.run_script(self.afc.post_unload_macro, gcmd=gcmd)
+            cur_lane.set_tool_unloaded(normal_toolchange=True, gcmd=gcmd)
             cur_lane.status = AFCLaneState.NONE
-            self.lane_tool_unloaded(cur_lane)
+            self.lane_tool_unloaded(cur_lane, gcmd)
             self.afc.save_vars()
             return True
         finally:
             self._operation_active = False
 
-    def _tail_unload(self, cur_lane: AFCLane, slot: int) -> bool:
+    def _tail_unload(self, cur_lane: AFCLane, slot: int, gcmd: Any = None) -> bool:
         """Book-keeping unload for a spent spool: the tail stays in the path
         (below the hub) and is pushed through the nozzle by the next load."""
+        gcmd = self._gcmd(gcmd)
         cur_lane.status = AFCLaneState.TOOL_UNLOADING
         cur_lane.disable_buffer()
         self._set_assist(slot, False)
-        cur_lane.unsync_to_extruder()
+        cur_lane.unsync_to_extruder(gcmd=gcmd)
         self._tail_pending.discard(cur_lane.name)
         # Only the frame (hub) sensor path leaves unsensed tail below the
         # sensor that the next load must push through; with a toolhead
@@ -2700,10 +2724,10 @@ class afcACE(afcUnit):
         cur_lane.loaded_to_hub = False
         cur_lane._load_state = False
         if self.afc.post_unload_macro is not None:
-            self.gcode.run_script_from_command(self.afc.post_unload_macro)
-        cur_lane.set_tool_unloaded(normal_toolchange=True)
+            self.afc.run_script(self.afc.post_unload_macro, gcmd=gcmd)
+        cur_lane.set_tool_unloaded(normal_toolchange=True, gcmd=gcmd)
         cur_lane.status = AFCLaneState.NONE
-        self.lane_tool_unloaded(cur_lane)
+        self.lane_tool_unloaded(cur_lane, gcmd)
         self.afc.save_vars()
         self.logger.info(
             f"{cur_lane.name} spent-spool unload: tail left in bowden, "
@@ -2783,7 +2807,8 @@ class afcACE(afcUnit):
     # ── PREP / system test ──────────────────────────────────────────
 
     def system_Test(self, cur_lane: AFCLane, delay: float, assignTcmd: bool,
-                    enable_movement: bool) -> bool:
+                    enable_movement: bool, gcmd: Any = None) -> bool:
+        gcmd = self._gcmd(gcmd)
         msg = ''
         succeeded = True
         status = self._get_status()
@@ -2814,22 +2839,22 @@ class afcACE(afcUnit):
                 # on every moonraker connect and units must push their lanes
                 # back (Orca's filament sync reads this)
                 self._publish_lane(cur_lane)
-                self.lane_loaded(cur_lane)
+                self.lane_loaded(cur_lane, gcmd=gcmd)
                 cur_lane.status = AFCLaneState.LOADED
                 msg += "<span class=success--text>SPOOL READY</span>"
                 if (cur_lane.tool_loaded
                         and cur_lane.extruder_obj.lane_loaded == cur_lane.name):
-                    cur_lane.sync_to_extruder()
+                    cur_lane.sync_to_extruder(gcmd=gcmd)
                     if self.afc.current == cur_lane.name:
                         self.afc.spool.set_active_spool(cur_lane.spool_id)
-                        self.lane_tool_loaded(cur_lane)
+                        self.lane_tool_loaded(cur_lane, gcmd=gcmd)
                         cur_lane.status = AFCLaneState.TOOLED
                         cur_lane.enable_buffer()
                         # Print-time feed assist for the loaded lane: armed
                         # by the status poll (an ACE 2 only once it extrudes)
                         self._assist_slot, self._assist_gen = slot, None
                     else:
-                        self.lane_tool_loaded_idle(cur_lane)
+                        self.lane_tool_loaded_idle(cur_lane, gcmd=gcmd)
                     self.printer.send_event("afc:tool_loaded", cur_lane)
             else:
                 if cur_lane.tool_loaded:
@@ -2842,7 +2867,7 @@ class afcACE(afcUnit):
                     msg += "<span class=warning--text>SPENT SPOOL (tail loaded) </span>"
                 if not cur_lane.remember_spool:
                     self.afc.spool.clear_values(cur_lane)
-                self.lane_not_ready(cur_lane)
+                self.lane_not_ready(cur_lane, gcmd=gcmd)
                 msg += 'EMPTY READY FOR SPOOL'
 
         if assignTcmd:
@@ -2859,13 +2884,15 @@ class afcACE(afcUnit):
 
     # ── calibration ─────────────────────────────────────────────────
 
-    def calibrate_bowden(self, cur_lane: AFCLane, dis, tol) -> Tuple[bool, str, float]:
+    def calibrate_bowden(self, cur_lane: AFCLane, dis, tol,
+                         gcmd: Any = None) -> Tuple[bool, str, float]:
         """Nothing to measure: every load homes on the sensor. AFC's
         calibration menu unpacks (ok, message, distance); anything else is an
         exception in a gcode handler, which shuts Klipper down."""
         return False, self.calibration_lane_message(), 0.0
 
-    def calibrate_lane(self, cur_lane: AFCLane, tol) -> Tuple[bool, str, float]:
+    def calibrate_lane(self, cur_lane: AFCLane, tol,
+                       gcmd: Any = None) -> Tuple[bool, str, float]:
         """AFC's all-lanes calibration lands here for non-direct hubs. There
         is nothing to calibrate per lane; "calibration_lane" makes AFC show
         calibration_lane_message instead."""

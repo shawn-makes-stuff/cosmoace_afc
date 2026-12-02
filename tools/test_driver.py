@@ -88,7 +88,7 @@ def load(frame_after_feed=True, protocol="ace1", sync_load_mm=None):
         move_e_pos=lambda *a, **k: feeds.append(("extrude", a[0])), save_vars=lambda: None,
         function=types.SimpleNamespace(in_print=lambda: False))
     ace._get_status = lambda **k: {"slots": [{"status": "ready"}]}
-    ace.lane_loading = lambda lane: None
+    ace.lane_loading = lambda lane, gcmd=None: None
     ace._park = lambda ext: None
     ace._set_assist = lambda slot, on: feeds.append(("assist", on))
     ace._sync_load = lambda slot, ext, mm: (feeds.append(("sync", mm)), (True, ""))[1]
@@ -99,11 +99,15 @@ def load(frame_after_feed=True, protocol="ace1", sync_load_mm=None):
             state["frame"] = frame_after_feed
         return True, ""
     ace._feed_until = feed_until
+    # _home_hub uses feed-assist on hardware; keep the early-feed length check
+    # on the stubbed _feed_until path.
+    ace._home_hub = lambda slot, fn, dist: feed_until(
+        slot, fn, dist + ace.bowden_overshoot, ace.feed_speed)
     hub = types.SimpleNamespace(is_virtual_pin=lambda: True, afc_bowden_length=810)
     ext = types.SimpleNamespace(tool_start=None, enable_runout=True, tool_stn=5,
                                 tool_load_speed=8, tool_end=None)
     lane = types.SimpleNamespace(name="lane1", hub_obj=hub, extruder_obj=ext,
-                                 dist_hub=1200, sync_to_extruder=lambda: None)
+                                 dist_hub=1200, sync_to_extruder=lambda **k: None)
     ace._tail_in_bowden = lambda l: False
     assert ace._load_inner(lane, ext, to_sensor=True)
     early = list(feeds)
@@ -306,15 +310,16 @@ def reset(sensor_lit):
         _check_extruder_temp=lambda lane: calls.append("heat"),
         restore_toolhead_temp=lambda st: calls.append("restore"),
         move_e_pos=lambda dist, *a, **k: calls.append(("E", dist)),
-        do_tool_cut_tip_form=lambda lane, ext: calls.append("cut"))
+        do_tool_cut_tip_form=lambda lane, ext, gcmd=None: calls.append("cut"))
     ext = types.SimpleNamespace(tool_start="hotend:PB2", tool_unload_speed=15,
                                 tool_stn_unload=32, tool_end_state=False,
                                 tool_sensor_after_extruder=0)
     lane = types.SimpleNamespace(
         name="lane3", tool_loaded=False, hub_obj=types.SimpleNamespace(is_virtual_pin=lambda: True),
         extruder_obj=ext, get_toolhead_pre_sensor_state=lambda: sensor_lit,
-        disable_buffer=lambda: None, sync_to_extruder=lambda: None, select_lane=lambda: None,
-        unsync_to_extruder=lambda: None, tool_max_unload_attempts=2, short_move_dis=10)
+        disable_buffer=lambda: None, sync_to_extruder=lambda **k: None,
+        select_lane=lambda **k: None, unsync_to_extruder=lambda **k: None,
+        tool_max_unload_attempts=2, short_move_dis=10)
     ace._retract_clear_of_sensors = lambda l, slot: (calls.append("ace retract"), (True, ""))[1]
     assert ace.reset_lane(lane)
     return calls

@@ -12,7 +12,8 @@ filament sync and the AFC panels in Mainsail, Fluidd and grumpyscreen.
 ## What you need
 
 - A Centauri Carbon 1 or 2 on COSMOS from October 2026 or newer (it needs
-  Klipper plugins).
+  Klipper plugins). Cosmos **26.11+** also ships an upstream `AFC_ACE` in
+  extras; this plugin overrides it (see Setup).
 - `elegoo_canvas = False` in `cosmos.conf`, even with a CANVAS toolhead.
 - One or more ACE units, either:
   - **ACE Pro:** pins 3 and 4 swapped on the 4-pin end of its cable (or an
@@ -58,8 +59,18 @@ filament sync and the AFC panels in Mainsail, Fluidd and grumpyscreen.
 5. **Check it:** the console shows `SPOOL READY` for each lane with a spool.
    Load one with `T0`.
 
-Update: `git -C /etc/klipper/plugins/AFC_ACE pull`, then restart. Remove:
-delete the include line and the folder, then restart.
+On Cosmos **26.11+**:
+- If Klipper halts with `Module 'AFC_ACE' found in both extras and plugins!`,
+  either pull this repo (the shared config sets
+  `[danger_options] allow_plugin_override: True`) or add that option under
+  `[danger_options]` in `printer.cfg`, then `RESTART`.
+- Pull this repo before relying on `PREP` / toolchanges: 26.11's AFC passes a
+  `gcmd` context into unit hooks that older cosmoace_afc builds reject, which
+  shows up as `Internal error on command:"PREP"`.
+
+Update: `git -C /etc/klipper/plugins/AFC_ACE pull`, then
+`/etc/init.d/klipper restart` (a gcode `RESTART` keeps the old driver loaded).
+Remove: delete the include line and the folder, then restart.
 
 ## Settings to set for your setup
 
